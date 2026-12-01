@@ -1,34 +1,20 @@
-
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
+from sqlalchemy import text
+from database import engine
 
 app = FastAPI()
-
 
 
 class Item(BaseModel):
     text: str
     is_done: bool = False
+    user_id: int
 
 
 class ItemUpdate(BaseModel):
     text: str | None = None
     is_done: bool | None = None
-
-
-# Lista de objetos
-items: list[Item] = [
-    Item(text="apple", is_done=False),
-    Item(text="banana", is_done=True),
-    Item(text="orange", is_done=False),
-    Item(text="pear", is_done=True),
-    Item(text="pineapple", is_done=True),
-    Item(text="pencil", is_done=False),
-    Item(text="sheet", is_done=False),
-    Item(text="ruler", is_done=False),
-    Item(text="compass", is_done=True),
-    Item(text="scissor", is_done=True),
-]
 
 
 @app.get("/")
@@ -37,72 +23,132 @@ def root():
 
 
 # CREATE
-@app.post("/items", response_model=Item, status_code=201)
+@app.post("/items", status_code=201)
 def create_item(item: Item):
-    items.append(item)
-    return item
-
-
-# READ ALL
-@app.get("/items", response_model=list[Item])
-def list_items(limit: int = 10):
-    if limit < 0:
-        raise HTTPException(
-            status_code=400,
-            detail="Limit cannot be negative"
+    with engine.begin() as connection:
+        result = connection.execute(
+            text("""
+                INSERT INTO items (text, is_done, user_id)
+                VALUES (:text, :is_done, :user_id)
+                RETURNING id, text, is_done, user_id
+            """),
+            {
+                "text": item.text,
+                "is_done": item.is_done,
+                "user_id": item.user_id
+            }
         )
 
-    return items[:limit]
+        return dict(result.one()._mapping)
+
+# READ ALL
+@app.get("/items")
+def list_items(limit: int = 10):
+    with engine.connect() as connection:
+        result = connection.execute(
+            text("""
+                SELECT id, text, is_done, user_id
+                FROM items 
+                ORDER BY id
+                LIMIT :limit
+            """),
+            {"limit": limit}
+        )
+
+        return [dict(row._mapping) for row in result]
 
 
 # READ ONE
-@app.get("/items/{item_id}", response_model=Item)
+@app.get("/items/{item_id}")
 def get_item(item_id: int):
-    if not 0 <= item_id < len(items):
-        raise HTTPException(
-            status_code=404,
-            detail=f"Item {item_id} not found"
+    with engine.connect() as connection:
+        result = connection.execute(
+            text("""
+                SELECT id, text, is_done, user_id
+                FROM items
+                WHERE id = :item_id
+            """),
+            {"item_id": item_id}
         )
 
-    return items[item_id]
+        item = result.mappings().first()
+
+        if item is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Item {item_id} not found"
+            )
+
+        return dict(item)
 
 
 # UPDATE
-@app.patch("/items/{item_id}", response_model=Item)
+@app.patch("/items/{item_id}")
 def update_item(item_id: int, item: ItemUpdate):
-    if not 0 <= item_id < len(items):
+
+    update_data = item.model_dump(
+        exclude_unset=True,
+        exclude_none=True
+    )
+
+    if not update_data:
         raise HTTPException(
-            status_code=404,
-            detail=f"Item {item_id} not found"
+            status_code=400,
+            detail="No fields to update"
         )
 
-    stored_item = items[item_id]
+    with engine.begin() as connection:
 
-    update_data = item.model_dump(exclude_unset=True)
+        result = connection.execute(
+            text("""
+                UPDATE items
+                SET
+                    text = COALESCE(:text, text),
+                    is_done = COALESCE(:is_done, is_done)
+                WHERE id = :item_id
+                RETURNING id, text, is_done, user_id
+            """),
+            {
+                "text": update_data.get("text"),
+                "is_done": update_data.get("is_done"),
+                "item_id": item_id
+            }
+        )
 
-    # Validar los datos antes de guardar
-    updated_item = Item.model_validate({
-        **stored_item.model_dump(),
-        **update_data
-    })
+        updated_item = result.mappings().first()
 
-    items[item_id] = updated_item
+        if updated_item is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Item {item_id} not found"
+            )
 
-    return updated_item
+        return dict(updated_item)
 
 
 # DELETE
 @app.delete("/items/{item_id}")
 def delete_item(item_id: int):
-    if not 0 <= item_id < len(items):
-        raise HTTPException(
-            status_code=404,
-            detail=f"Item {item_id} not found"
+    with engine.begin() as connection:
+        result = connection.execute(
+            text("""
+                DELETE FROM items
+                WHERE id = :item_id
+                RETURNING id, text, is_done, user_id
+            """),
+            {"item_id": item_id}
         )
 
-    deleted_item = items.pop(item_id)
+        deleted_item = result.mappings().first()
 
-    return {
-        "message": "Item deleted successfully",
-        "deleted_item": deleted_item
-    }
+        if deleted_item is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Item {item_id} not found"
+            )
+
+        return {
+            "message": "Item deleted successfully",
+            "deleted_item": dict(deleted_item)
+        }
+
